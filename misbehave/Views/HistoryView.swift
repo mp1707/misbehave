@@ -100,7 +100,7 @@ struct HistoryView: View {
                 partnerRole: connection.resolvedPartnerRole,
                 partnerMascot: connection.partnerMascot,
                 editing: event.comment
-            ) { note in
+            ) { note, _ in
                 model.editNote(of: event.id, in: connection.id, to: note)
             }
             .themed(look)
@@ -193,6 +193,10 @@ private struct HistoryRow: View {
             }
             // Room for the time, which sits in the top corner however wide the note makes the bubble.
             .padding(.trailing, event.editedAt == nil ? 64 : 80)
+            if event.hasImage {
+                PointPhoto(id: event.id)
+                    .padding(.vertical, 2)
+            }
             if !event.comment.isEmpty {
                 Text(verbatim: event.comment)
                     .cozyFont(.body)
@@ -232,6 +236,84 @@ private struct HistoryRow: View {
         let time = event.createdAt.formatted(date: .omitted, time: .shortened)
         let giver = received ? connection.partnerDisplayName : String(localized: "You")
         let edited = event.editedAt == nil ? "" : ", " + String(localized: "edited")
-        return Text(verbatim: "\(giver), \(points), \(event.comment), \(time)\(edited)")
+        let photo = event.hasImage ? ", " + String(localized: "with a photo") : ""
+        return Text(verbatim: "\(giver), \(points)\(photo), \(event.comment), \(time)\(edited)")
+    }
+}
+
+/// The photo that came with a point, as a small picture in the bubble; a tap shows it full screen.
+private struct PointPhoto: View {
+    var id: String
+    @Environment(AppModel.self) private var model
+    @State private var thumbnail: UIImage?
+    @State private var isMissing = false
+    @State private var isShowingFull = false
+
+    private let width: CGFloat = 220
+
+    var body: some View {
+        Group {
+            if let thumbnail {
+                let ratio = thumbnail.size.height / max(thumbnail.size.width, 1)
+                Button { isShowingFull = true } label: {
+                    Image(uiImage: thumbnail)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: width, height: min(max(width * ratio, 130), 290))
+                        .clipShape(.rect(cornerRadius: 16))
+                }
+                .buttonStyle(SquishyButtonStyle())
+                .accessibilityLabel(Text("Photo"))
+            } else if !isMissing {
+                RoundedRectangle(cornerRadius: 16)
+                    .fill(.white.opacity(0.25))
+                    .frame(width: width, height: width * 0.75)
+            }
+        }
+        .task(id: id) {
+            let images = model.images
+            let loaded = await Task.detached(priority: .userInitiated) {
+                UIImage(contentsOfFile: images.thumbnailURL(for: id).path)
+                    ?? UIImage(contentsOfFile: images.url(for: id).path)?.preparingThumbnail(of: CGSize(width: 640, height: 640))
+            }.value
+            thumbnail = loaded
+            isMissing = loaded == nil
+        }
+        .fullScreenCover(isPresented: $isShowingFull) {
+            FullPhotoView(url: model.images.url(for: id))
+        }
+    }
+}
+
+private struct FullPhotoView: View {
+    var url: URL
+    @Environment(\.dismiss) private var dismiss
+    @State private var image: UIImage?
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .accessibilityLabel(Text("Photo"))
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            Button("Close", systemImage: "xmark") { dismiss() }
+                .labelStyle(.iconOnly)
+                .font(.title3.weight(.semibold))
+                .foregroundStyle(.white)
+                .frame(width: 44, height: 44)
+                .background(.white.opacity(0.18), in: .circle)
+                .padding(16)
+        }
+        .contentShape(.rect)
+        .onTapGesture { dismiss() }
+        .statusBarHidden()
+        .task {
+            image = await Task.detached(priority: .userInitiated) { UIImage(contentsOfFile: url.path) }.value
+        }
     }
 }

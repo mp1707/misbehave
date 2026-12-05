@@ -234,6 +234,7 @@ final class SyncCoordinator: CKSyncEngineDelegate {
             } else {
                 serverPoints[record.recordID] = record
                 if CloudSchema.hasComment(record) { model.commentSaved() }
+                if CloudSchema.hasImage(record) { model.imageSaved() }
                 if let again = model.pointUploaded(record) { queuePoint(again.event, in: again.connection) }
             }
         }
@@ -281,6 +282,13 @@ final class SyncCoordinator: CKSyncEngineDelegate {
                 }
             case .zoneNotFound, .userDeletedZone:
                 model.zoneDisappeared(record.recordID.zoneID, side: side)
+            case let code where (code == .serverRejectedRequest || code == .invalidArguments || code == .quotaExceeded)
+                && !isProfile && CloudSchema.hasImage(record):
+                // The Production schema may not know photos yet, or iCloud is full. The point matters
+                // more than its photo, so it goes out again without one.
+                model.imageRejected(failure.error)
+                engine.state.add(pendingRecordZoneChanges: [.saveRecord(record.recordID)])
+                scheduleSend(side)
             case let code where (code == .serverRejectedRequest || code == .invalidArguments)
                 && !isProfile && CloudSchema.hasComment(record):
                 // Most likely the Production schema has no comment field yet. The point matters more

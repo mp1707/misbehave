@@ -5,8 +5,23 @@ import UserNotifications
 /// The little picture next to the notification text: the receiver's mascot with the points on it,
 /// in the connection's colours. It is the only part of a notification an app can colour.
 public enum NotificationSticker {
-    public static func attachment(for summary: PointSummary) -> UNNotificationAttachment? {
-        attachment(mascot: summary.mascot, role: summary.role, look: summary.look, delta: summary.delta)
+    /// The photo that came with the point if there is one, else the mascot sticker.
+    public static func attachment(for summary: PointSummary, images: PointImages = .shared) -> UNNotificationAttachment? {
+        if let id = summary.imageEventID, let photo = photoAttachment(images.url(for: id)) {
+            return photo
+        }
+        return attachment(mascot: summary.mascot, role: summary.role, look: summary.look, delta: summary.delta)
+    }
+
+    /// The system moves an attachment's file into its own store, so it gets a copy.
+    private static func photoAttachment(_ source: URL) -> UNNotificationAttachment? {
+        let copy = FileManager.default.temporaryDirectory.appendingPathComponent("photo-\(UUID().uuidString).jpg")
+        do {
+            try FileManager.default.copyItem(at: source, to: copy)
+            return try UNNotificationAttachment(identifier: "photo", url: copy)
+        } catch {
+            return nil
+        }
     }
 
     public static func attachment(mascot: String, role: Role, look: Look, delta: Int) -> UNNotificationAttachment? {

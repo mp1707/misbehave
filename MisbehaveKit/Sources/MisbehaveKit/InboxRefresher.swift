@@ -18,11 +18,13 @@ public actor InboxRefresher {
     }
 
     private let store: LocalStore
+    private let images: PointImages
     private let containerID: String
     private var tail: Task<Outcome, Never>?
 
-    public init(store: LocalStore = .shared, containerID: String = AppConfig.cloudContainerID) {
+    public init(store: LocalStore = .shared, images: PointImages = .shared, containerID: String = AppConfig.cloudContainerID) {
         self.store = store
+        self.images = images
         self.containerID = containerID
     }
 
@@ -62,7 +64,7 @@ public actor InboxRefresher {
                 if let event = CloudSchema.event(from: record) {
                     guard event.from == connection.side.other else { continue }
                     let known = connection.events.first { $0.id == event.id }
-                    if let known, known.comment == event.comment {
+                    if let known, known.comment == event.comment, known.hasImage || !event.hasImage {
                         zone.events.removeAll { $0.id == event.id }
                         continue
                     }
@@ -119,6 +121,10 @@ public actor InboxRefresher {
                 for result in page.modificationResultsByID.values {
                     if let modification = try? result.get() {
                         records.append(modification.record)
+                        // The downloaded file does not outlive the fetch, so the photo is copied right here.
+                        if let file = CloudSchema.imageFile(of: modification.record) {
+                            images.saveDownloaded(file, for: modification.record.recordID.recordName)
+                        }
                     }
                 }
                 for deletion in page.deletions where CloudSchema.isPoint(deletion.recordType) {

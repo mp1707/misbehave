@@ -57,6 +57,7 @@ public struct LocalStore: Sendable {
         try? FileManager.default.removeItem(at: stateURL)
         try? FileManager.default.removeItem(at: inboxURL)
         try? FileManager.default.removeItem(at: diagnosticsURL)
+        try? FileManager.default.removeItem(at: directory.appendingPathComponent("images", isDirectory: true))
     }
 
     private func read<T: Decodable>(_ type: T.Type, from url: URL) -> T? {

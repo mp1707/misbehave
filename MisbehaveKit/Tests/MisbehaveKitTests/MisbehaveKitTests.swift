@@ -1,5 +1,6 @@
 import CloudKit
 import Foundation
+import ImageIO
 import Testing
 @testable import MisbehaveKit
 
@@ -403,5 +404,103 @@ private func makeConnection(id: String = "conn-1", side: Side = .owner, events: 
         #expect(Mascots.emoji(in: "👩‍❤️‍👨") == "👩‍❤️‍👨")
         #expect(Mascots.emoji(in: "A") == nil)
         #expect(Mascots.emoji(in: "") == nil)
+    }
+}
+
+@Suite struct PhotoTests {
+    private func temporaryImages() -> PointImages {
+        PointImages(directory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+    }
+
+    /// A big, noisy PNG, like a photo straight from the library.
+    private func bigPNG(width: Int = 4032, height: Int = 3024) -> Data {
+        let context = CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        for i in 0..<400 {
+            context.setFillColor(CGColor(red: CGFloat(i % 7) / 7, green: CGFloat(i % 11) / 11, blue: CGFloat(i % 13) / 13, alpha: 1))
+            context.fill(CGRect(x: (i * 97) % width, y: (i * 61) % height, width: 300, height: 200))
+        }
+        let output = NSMutableData()
+        let destination = CGImageDestinationCreateWithData(output, "public.png" as CFString, 1, nil)!
+        CGImageDestinationAddImage(destination, context.makeImage()!, nil)
+        CGImageDestinationFinalize(destination)
+        return output as Data
+    }
+
+    private func pixelSize(_ data: Data) -> (Int, Int) {
+        let source = CGImageSourceCreateWithData(data as CFData, nil)!
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as! [CFString: Any]
+        return (properties[kCGImagePropertyPixelWidth] as! Int, properties[kCGImagePropertyPixelHeight] as! Int)
+    }
+
+    @Test func photosAreScaledDownAndCompressed() throws {
+        let original = bigPNG()
+        let compressed = try #require(PointImages.compress(original))
+        let (width, height) = pixelSize(compressed)
+        #expect(width == 1440)
+        #expect(height == 1080)
+        #expect(compressed.count < original.count)
+        #expect(compressed.count < 600_000)
+    }
+
+    @Test func savingMakesAThumbnailAndPruningKeepsWhatIsStillUsed() throws {
+        let images = temporaryImages()
+        let photo = try #require(PointImages.compress(bigPNG(width: 1200, height: 900)))
+        try images.save(photo, for: "kept")
+        try images.save(photo, for: "gone")
+        #expect(images.exists("kept"))
+        let thumbnail = try Data(contentsOf: images.thumbnailURL(for: "kept"))
+        #expect(pixelSize(thumbnail).0 == PointImages.thumbnailPixelSize)
+
+        images.prune(keeping: ["kept", "gone"], grace: 0)
+        #expect(images.exists("gone"))
+        images.prune(keeping: ["kept"], grace: 3600)
+        #expect(images.exists("gone"), "a fresh file may belong to a point not merged yet")
+        images.prune(keeping: ["kept"], grace: 0)
+        #expect(!images.exists("gone"))
+        #expect(!FileManager.default.fileExists(atPath: images.thumbnailURL(for: "gone").path))
+        #expect(images.exists("kept"))
+    }
+
+    @Test func idsNeverLeaveTheFolder() {
+        let images = temporaryImages()
+        #expect(images.url(for: "../../evil").deletingLastPathComponent().path == images.directory.path)
+    }
+
+    @Test func aPhotoFlagArrivesWithTheRecord() {
+        let zoneID = CKRecordZone.ID(zoneName: "conn-1", ownerName: CKCurrentUserDefaultName)
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("p.jpg")
+        let event = PointEvent(id: "e1", from: .owner, delta: 1, comment: "look", hasImage: true)
+        let record = CloudSchema.pointRecord(event, in: zoneID, imageURL: file)
+        #expect(CloudSchema.imageFile(of: record) == file)
+        #expect(CloudSchema.event(from: record)?.hasImage == true)
+        #expect(CloudSchema.event(from: CloudSchema.pointRecord(event, in: zoneID))?.hasImage == false)
+    }
+
+    @Test func aNoteChangeDoesNotUploadThePhotoAgain() {
+        let zoneID = CKRecordZone.ID(zoneName: "conn-1", ownerName: CKCurrentUserDefaultName)
+        let first = FileManager.default.temporaryDirectory.appendingPathComponent("first.jpg")
+        let event = PointEvent(id: "e1", from: .owner, delta: 1, comment: "new", hasImage: true)
+        let server = CloudSchema.pointRecord(event, in: zoneID, imageURL: first)
+        let again = CloudSchema.pointRecord(event, in: zoneID, base: server, imageURL: FileManager.default.temporaryDirectory.appendingPathComponent("second.jpg"))
+        #expect(CloudSchema.imageFile(of: again) == first)
+    }
+
+    @Test func theNotificationShowsTheNewestPhoto() {
+        var state = StoreState()
+        state.connections = [makeConnection(events: [
+            PointEvent(id: "old", from: .participant, delta: 1, comment: "a", createdAt: Date(timeIntervalSince1970: 10), hasImage: true),
+            PointEvent(id: "new", from: .participant, delta: 1, comment: "b", createdAt: Date(timeIntervalSince1970: 20), hasImage: true),
+            PointEvent(id: "plain", from: .participant, delta: 1, comment: "c", createdAt: Date(timeIntervalSince1970: 30)),
+        ])]
+        #expect(state.unseenSummaries().first?.imageEventID == "new")
+    }
+
+    @Test func aPhotoLearnedLaterIsMerged() {
+        var connection = makeConnection(events: [PointEvent(id: "e1", from: .participant, delta: 1, comment: "hi")])
+        #expect(connection.insert(PointEvent(id: "e1", from: .participant, delta: 1, comment: "hi", hasImage: true)) == .edited)
+        #expect(connection.events[0].hasImage)
     }
 }

@@ -4,6 +4,7 @@ iPhone app for couples. Two people link their iPhones and give each other points
 
 - Each person picks a role, `goodgirl` or `goodboy` (shown untranslated). It names the points they collect.
 - A person can have several connections; each has its own score, strictly separate.
+- A point can carry one photo (photo library only, no camera). It is compressed to 1440 px / JPEG 0.6 (about 150–450 KB), shows in the history bubble and replaces the mascot picture in the partner's notification.
 - Each connection shows its history below the buttons: every point with its note, chat-style (partner's on the left under their mascot, own on the right), grouped by day.
 - A person can give the partner a nickname per connection (pet names differ between couples). It is local only (`Connection.partnerNickname`) and wins over the partner's own name everywhere on that iPhone: list, widget, push.
 - Free, no accounts, no own server, no ads, no tracking, no third-party code.
@@ -54,6 +55,7 @@ JSON files in the App Group container (`group.com.mp17.mpapps.misbehave`), each 
 - `store.json`: written only by the app. Holds the app's own look (`StoreState.look`) and the partner nicknames, which never leave the device.
 - `inbox.json`: written only by the notification extension (what it fetched, plus its last run for diagnostics).
 - `diagnostics.json`: written only by the app.
+- `images/<event id>.jpg` and `-thumb.jpg` (`PointImages`): a photo never changes, so app and extension may both write it (same bytes, atomically); only the app deletes, and prunes orphans older than an hour on launch.
 
 Readers (widget, extension) use `LocalStore.snapshot()`, which merges store and inbox. Local first: a tap is written to the device immediately and synced afterwards.
 
@@ -64,12 +66,13 @@ Container `iCloud.com.mp17.mpapps.misbehave`. **A connection is a record zone** 
 | Record type | Record name | Fields |
 | --- | --- | --- |
 | `Profile` | `owner` or `participant` | `role`, `displayName` |
-| `PointFromOwner` | event id | `delta` (+1/−1), `createdAt`, `comment` (String) |
-| `PointFromParticipant` | event id | `delta` (+1/−1), `createdAt`, `comment` (String) |
+| `PointFromOwner` | event id | `delta` (+1/−1), `createdAt`, `comment` (String), `image` (Asset) |
+| `PointFromParticipant` | event id | `delta` (+1/−1), `createdAt`, `comment` (String), `image` (Asset) |
 | `ConnectionStyle` | `style` | `payload` (String: `ConnectionStyle` as JSON) |
 
 - A score is the sum of the other side's deltas. No counters, so no sync conflicts. The giver can change a point's note at any time and take the point back (delete the record) within 2 minutes (`AppConfig.deleteWindow`); the delta never changes. Both through a long press on the own bubble in the history.
 - Changing a note saves on top of the server's record: its system fields come from the last save or from the `serverRecordChanged` conflict (kept in memory by `SyncCoordinator`). "Edited" is read from the record's `modificationDate` vs `creationDate`, so it needs no field. A deletion not yet confirmed stays in `Connection.pendingDeletions` so a fetch cannot bring the point back.
+- Photos count against the iCloud storage of the inviting person (the zone lives in their private database), both directions. If iCloud refuses a photo (schema without `image`, or quota), the point goes out again without it for the rest of that launch; Diagnose shows the error. A downloaded asset file is only valid while the fetch result is handled, so it is copied into `images/` right there.
 - `comment` is required in the UI but optional in the data (older points have none). If iCloud rejects a point because of the note (Production schema without the field), the app resends it without the note for the rest of that launch, so the point still arrives; Diagnose shows the error.
 - The style record is written by both partners; on a conflict the newer `updatedAt` inside the JSON wins. New look options need no schema change, only a new JSON key.
 - Which side a device is follows from the database the zone is in: private = owner, shared = participant. No local person id.
@@ -81,7 +84,7 @@ Container `iCloud.com.mp17.mpapps.misbehave`. **A connection is a record zone** 
 
 1. Two `CKDatabaseSubscription`s filtered by record type: private database on `PointFromParticipant`, shared on `PointFromOwner`. So only the partner's points trigger a push. They are re-saved on every launch.
 2. The push carries a neutral localized text (`push.neutral.body`), `mutable-content` and `content-available`.
-3. The notification extension fetches the new points (and the connection's style) with its own change tokens, writes them to the inbox, sets the real text ("+1 goodboy point" and the notes), attaches a picture of the receiver's mascot with the points in the connection's colours and pattern (`NotificationSticker`, the only part of a notification an app can colour) and reloads the widget.
+3. The notification extension fetches the new points (and the connection's style) with its own change tokens, writes them to the inbox, sets the real text ("+1 goodboy point" and the notes), attaches the point's photo if it has one, else a picture of the receiver's mascot with the points in the connection's colours and pattern (`NotificationSticker`, the only part of a notification an app can colour) and reloads the widget.
 4. `content-available` also wakes the app, which syncs and reloads the widget.
 5. A changed note or a point taken back triggers the same push (a database subscription cannot tell them apart, and only the filtering entitlement could silence it); the extension then says "Changed a note: “…”" or "Took back the +1 goodgirl point". With the push's collapse id it replaces the earlier notification.
 6. Fallback: if points arrive through a background sync and no remote notification was delivered, the app posts a local one.
@@ -145,6 +148,8 @@ xcodebuild -exportArchive -archivePath "$TMP/misbehave.xcarchive" \
 ## Open
 
 - Not yet seen on two real iPhones: a look changed on one phone reaching the other, its widget and the notification picture.
+- The `image` field is not in the Production schema yet: create it in Development (Asset, on both point types), then Marco deploys. Until then TestFlight points arrive without their photo.
+- Not yet seen on two real iPhones: a photo reaching the partner (history, notification picture).
 - Not yet seen on two real iPhones: a changed note or a point taken back reaching the partner (app, widget, push text), and whether CloudKit pushes for a deleted record at all.
 
 

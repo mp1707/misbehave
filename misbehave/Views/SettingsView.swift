@@ -201,6 +201,7 @@ struct DiagnosticsView: View {
                 row("Last fallback notification", date: diagnostics.lastFallbackNotificationAt)
                 row("Last point sent with its note", date: diagnostics.lastCommentSavedAt, error: diagnostics.commentError)
                 row("Last look sent", date: diagnostics.lastStyleSavedAt, error: diagnostics.styleError)
+                row("Last point sent with its photo", date: diagnostics.lastImageSavedAt, error: diagnostics.imageError)
             } header: {
                 Text("What happened")
             } footer: {

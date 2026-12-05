@@ -28,6 +28,8 @@ public struct PointEvent: Codable, Sendable, Hashable, Identifiable {
     public var createdAt: Date
     /// When the note was last changed; nil if it never was.
     public var editedAt: Date?
+    /// A photo came with the point; the file lives in `PointImages` under the event id.
+    public var hasImage: Bool
     /// Written locally (new or edited) but not yet confirmed by CloudKit.
     public var unsent: Bool
 
@@ -38,6 +40,7 @@ public struct PointEvent: Codable, Sendable, Hashable, Identifiable {
         comment: String = "",
         createdAt: Date = .now,
         editedAt: Date? = nil,
+        hasImage: Bool = false,
         unsent: Bool = false
     ) {
         self.id = id
@@ -46,6 +49,7 @@ public struct PointEvent: Codable, Sendable, Hashable, Identifiable {
         self.comment = comment
         self.createdAt = createdAt
         self.editedAt = editedAt
+        self.hasImage = hasImage
         self.unsent = unsent
     }
 
@@ -62,6 +66,7 @@ public struct PointEvent: Codable, Sendable, Hashable, Identifiable {
         comment = try container.decodeIfPresent(String.self, forKey: .comment) ?? ""
         createdAt = try container.decode(Date.self, forKey: .createdAt)
         editedAt = try container.decodeIfPresent(Date.self, forKey: .editedAt)
+        hasImage = try container.decodeIfPresent(Bool.self, forKey: .hasImage) ?? false
         unsent = try container.decodeIfPresent(Bool.self, forKey: .unsent) ?? false
     }
 }
@@ -94,6 +99,10 @@ extension Array where Element == PointEvent {
             return .confirmed
         }
         guard !event.unsent else { return .unchanged }
+        if event.hasImage && !known.hasImage {
+            self[index].hasImage = true
+            if event.comment == known.comment { return .edited }
+        }
         if event.comment != known.comment {
             self[index].comment = event.comment
             self[index].editedAt = event.editedAt ?? known.editedAt ?? .now
@@ -388,6 +397,10 @@ public struct AppDiagnostics: Codable, Sendable, Hashable {
     public var lastStyleSavedAt: Date?
     /// Set when iCloud refused a look, e.g. because the Production schema lacks `ConnectionStyle`.
     public var styleError: String?
+    /// Last time a point went to iCloud together with its photo.
+    public var lastImageSavedAt: Date?
+    /// Set when iCloud refused a photo, e.g. because the Production schema lacks the field or iCloud is full.
+    public var imageError: String?
 
     public init() {}
 }
@@ -408,7 +421,7 @@ public struct Inbox: Codable, Sendable, Hashable {
                 continue
             }
             zone.events.removeAll { event in
-                connection.events.contains { $0.id == event.id && $0.comment == event.comment }
+                connection.events.contains { $0.id == event.id && $0.comment == event.comment && ($0.hasImage || !event.hasImage) }
             }
             zone.deletedEventIDs = zone.deletedEventIDs.filter(connection.containsEvent)
             zones[id] = zone

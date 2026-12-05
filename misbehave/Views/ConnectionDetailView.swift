@@ -173,8 +173,8 @@ private struct ActiveConnectionView: View {
         .animation(.snappy, value: connection.partnerScore)
         .sensoryFeedback(trigger: connection.partnerScore) { old, new in new > old ? .increase : .decrease }
         .sheet(item: $composing) { point in
-            PointNoteSheet(delta: point.delta, partnerName: connection.partnerDisplayName, partnerRole: partnerRole, partnerMascot: connection.partnerMascot) { note in
-                model.givePoint(point.delta, comment: note, in: connection.id)
+            PointNoteSheet(delta: point.delta, partnerName: connection.partnerDisplayName, partnerRole: partnerRole, partnerMascot: connection.partnerMascot) { note, photo in
+                model.givePoint(point.delta, comment: note, image: photo, in: connection.id)
             }
             .themed(look)
         }

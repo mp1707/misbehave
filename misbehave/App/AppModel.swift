@@ -32,11 +32,15 @@ final class AppModel {
     /// iCloud refused a note this launch, most likely because the Production schema lacks the field.
     /// Points then go out without their note so they still arrive; the next launch tries again.
     @ObservationIgnored private(set) var cloudRejectsComments = false
+    /// iCloud refused a photo this launch (schema without the field, or iCloud full). Points then go
+    /// out without their photo so they still arrive; the next launch tries again.
+    @ObservationIgnored private(set) var cloudRejectsImages = false
     private var notificationStatusIsKnown = false
     private var notificationPromptSnoozed = false
     private(set) var diagnostics: AppDiagnostics
 
     @ObservationIgnored private let store: LocalStore
+    @ObservationIgnored let images: PointImages
     @ObservationIgnored private(set) lazy var sync = SyncCoordinator(model: self)
     @ObservationIgnored private var pendingShare: CKShare.Metadata?
     @ObservationIgnored private var demoReply: Task<Void, Never>?
@@ -47,8 +51,9 @@ final class AppModel {
     @ObservationIgnored private var unannounced: Set<String> = []
     @ObservationIgnored private var announcement: Task<Void, Never>?
 
-    init(store: LocalStore = .shared) {
+    init(store: LocalStore = .shared, images: PointImages = .shared) {
         self.store = store
+        self.images = images
         state = store.snapshot()
         diagnostics = store.loadDiagnostics()
     }
@@ -118,6 +123,7 @@ final class AppModel {
             $0.lastActiveAt = .now
         }
         UNUserNotificationCenter.current().removeAllDeliveredNotifications()
+        pruneImages(alsoKeeping: inbox)
         sync.requeueUnsent(in: state)
         sync.fetchNow()
         Task {
@@ -125,6 +131,14 @@ final class AppModel {
             await refreshNotificationStatus()
             await ensureSubscriptionsIfNeeded()
         }
+    }
+
+    /// Photos of points that are gone: taken back, or their connection ended.
+    private func pruneImages(alsoKeeping inbox: Inbox) {
+        var ids = Set(state.connections.flatMap { $0.events.filter(\.hasImage).map(\.id) })
+        for zone in inbox.zones.values { ids.formUnion(zone.events.map(\.id)) }
+        let images = images
+        Task.detached(priority: .utility) { images.prune(keeping: ids) }
     }
 
     func sceneLeftForeground() {
@@ -306,6 +320,7 @@ final class AppModel {
         guard let connection = connection(id) else { return }
         path.removeAll { $0 == id }
         mutate { $0.connections.removeAll { $0.id == id } }
+        for event in connection.events where event.hasImage { images.delete(event.id) }
         if connection.isDemo {
             demoReply?.cancel()
             demoPending = []
@@ -357,10 +372,15 @@ final class AppModel {
     // MARK: Points
 
     /// Every point carries a note, so the partner knows what it was for.
-    func givePoint(_ delta: Int, comment: String, in id: String) {
+    /// `image` is already compressed (`PointImages.compress`).
+    func givePoint(_ delta: Int, comment: String, image: Data? = nil, in id: String) {
         let comment = AppConfig.cleanComment(comment)
         guard !comment.isEmpty, let connection = connection(id), connection.phase == .active else { return }
-        let event = PointEvent(from: connection.side, delta: delta, comment: comment, unsent: !connection.isDemo)
+        var event = PointEvent(from: connection.side, delta: delta, comment: comment, unsent: !connection.isDemo)
+        if let image {
+            // On disk before the point exists, so the history and the upload find it.
+            event.hasImage = (try? images.save(image, for: event.id)) != nil
+        }
         mutate { state in
             guard let index = state.connections.firstIndex(where: { $0.id == id }) else { return }
             state.connections[index].insert(event)
@@ -401,6 +421,7 @@ final class AppModel {
             state.connections[c].pendingDeletions.insert(eventID)
             return state.connections[c]
         }
+        images.delete(eventID)
         if let queued { sync.queuePointDeletion(eventID, in: queued) }
     }
 
@@ -566,6 +587,12 @@ final class AppModel {
     /// Applies fetched records. Connections are found by zone, never by name.
     func applyFetched(_ records: [CKRecord], side: Side) {
         guard !records.isEmpty else { return }
+        for record in records {
+            // CloudKit's downloaded file is gone once this event is handled.
+            if let file = CloudSchema.imageFile(of: record) {
+                images.saveDownloaded(file, for: record.recordID.recordName)
+            }
+        }
         let skipped = sync.zonesPendingRemoval(side: side)
         var partnerLeft: [String] = []
         var receivedIn: Set<String> = []
@@ -631,6 +658,7 @@ final class AppModel {
                 state.connections[index].pendingDeletions.remove(recordID.recordName)
             }
         }
+        for recordID in recordIDs { images.delete(recordID.recordName) }
     }
 
     func zoneAppeared(_ zoneID: CKRecordZone.ID, side: Side) {
@@ -697,6 +725,19 @@ final class AppModel {
         noteDiagnostics { $0.commentError = InboxRefresher.describe(error) }
     }
 
+    /// iCloud refused a point's photo; from now on points go out without one until the next launch.
+    func imageRejected(_ error: CKError) {
+        cloudRejectsImages = true
+        noteDiagnostics { $0.imageError = InboxRefresher.describe(error) }
+    }
+
+    func imageSaved() {
+        noteDiagnostics {
+            $0.lastImageSavedAt = .now
+            $0.imageError = nil
+        }
+    }
+
     func commentSaved() {
         noteDiagnostics {
             $0.lastCommentSavedAt = .now
@@ -729,6 +770,7 @@ final class AppModel {
             state.connections[c].pendingDeletions.remove(recordID.recordName)
             state.connections[c].removeEvent(recordID.recordName)
         }
+        images.delete(recordID.recordName)
     }
 
     /// Our profile reached CloudKit, or CloudKit told us what it has instead (`server`).
@@ -811,7 +853,8 @@ final class AppModel {
             event,
             in: recordID.zoneID,
             includingComment: !cloudRejectsComments,
-            base: sync.serverPoint(recordID)
+            base: sync.serverPoint(recordID),
+            imageURL: event.hasImage && !cloudRejectsImages && images.exists(event.id) ? images.url(for: event.id) : nil
         )
     }
 }

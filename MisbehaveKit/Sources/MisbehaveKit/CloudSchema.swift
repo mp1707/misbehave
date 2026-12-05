@@ -22,6 +22,8 @@ public enum CloudSchema {
         public static let delta = "delta"
         public static let createdAt = "createdAt"
         public static let comment = "comment"
+        /// The photo of a point (Asset), compressed by `PointImages.compress`.
+        public static let image = "image"
         /// `ConnectionStyle` as JSON, so new options need no schema change.
         public static let payload = "payload"
     }
@@ -65,11 +67,14 @@ public enum CloudSchema {
 
     /// `includingComment: false` leaves the note out, for when the server's schema does not know the field yet.
     /// `base` is the record as the server last had it; changing a note needs its system fields.
+    /// `imageURL` is the photo's file; it is left out when `base` already carries the photo,
+    /// so changing a note does not upload it again.
     public static func pointRecord(
         _ event: PointEvent,
         in zoneID: CKRecordZone.ID,
         includingComment: Bool = true,
-        base: CKRecord? = nil
+        base: CKRecord? = nil,
+        imageURL: URL? = nil
     ) -> CKRecord {
         let recordID = CKRecord.ID(recordName: event.id, zoneID: zoneID)
         let record = base.flatMap { $0.recordID == recordID ? $0.copy() as? CKRecord : nil }
@@ -79,11 +84,23 @@ public enum CloudSchema {
         if includingComment && !event.comment.isEmpty {
             record[Field.comment] = event.comment
         }
+        if let imageURL, record[Field.image] == nil {
+            record[Field.image] = CKAsset(fileURL: imageURL)
+        }
         return record
     }
 
     public static func hasComment(_ record: CKRecord) -> Bool {
         record[Field.comment] != nil
+    }
+
+    public static func hasImage(_ record: CKRecord) -> Bool {
+        record[Field.image] != nil
+    }
+
+    /// Where CloudKit put the downloaded photo. Only valid while the fetch result is being handled.
+    public static func imageFile(of record: CKRecord) -> URL? {
+        (record[Field.image] as? CKAsset)?.fileURL
     }
 
     public static func comment(of record: CKRecord) -> String {
@@ -116,7 +133,8 @@ public enum CloudSchema {
             delta: delta,
             comment: comment(of: record),
             createdAt: createdAt,
-            editedAt: editedAt
+            editedAt: editedAt,
+            hasImage: hasImage(record)
         )
     }
 

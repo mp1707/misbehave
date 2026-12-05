@@ -12,6 +12,8 @@ public struct PointSummary: Sendable, Equatable {
     /// What the receiving person looks like here, for the notification picture.
     public var mascot: String
     public var look: Look
+    /// The newest of these points that came with a photo; the notification shows it instead of the mascot.
+    public var imageEventID: String?
 
     public init(
         connectionID: String,
@@ -20,7 +22,8 @@ public struct PointSummary: Sendable, Equatable {
         delta: Int,
         comments: [String] = [],
         mascot: String? = nil,
-        look: Look = Look()
+        look: Look = Look(),
+        imageEventID: String? = nil
     ) {
         self.connectionID = connectionID
         self.partnerName = partnerName
@@ -29,6 +32,7 @@ public struct PointSummary: Sendable, Equatable {
         self.comments = comments
         self.mascot = mascot ?? role.emoji
         self.look = look
+        self.imageEventID = imageEventID
     }
 }
 
@@ -51,7 +55,8 @@ extension StoreState {
                 delta: unseen.reduce(0) { $0 + $1.delta },
                 comments: unseen.sorted { $0.createdAt < $1.createdAt }.map(\.comment).filter { !$0.isEmpty },
                 mascot: connection.myMascot,
-                look: connection.look
+                look: connection.look,
+                imageEventID: unseen.filter(\.hasImage).max { $0.createdAt < $1.createdAt }?.id
             )
         }
     }
