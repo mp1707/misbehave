@@ -64,11 +64,16 @@ public enum CloudSchema {
     }
 
     /// `includingComment: false` leaves the note out, for when the server's schema does not know the field yet.
-    public static func pointRecord(_ event: PointEvent, in zoneID: CKRecordZone.ID, includingComment: Bool = true) -> CKRecord {
-        let record = CKRecord(
-            recordType: pointRecordType(from: event.from),
-            recordID: CKRecord.ID(recordName: event.id, zoneID: zoneID)
-        )
+    /// `base` is the record as the server last had it; changing a note needs its system fields.
+    public static func pointRecord(
+        _ event: PointEvent,
+        in zoneID: CKRecordZone.ID,
+        includingComment: Bool = true,
+        base: CKRecord? = nil
+    ) -> CKRecord {
+        let recordID = CKRecord.ID(recordName: event.id, zoneID: zoneID)
+        let record = base.flatMap { $0.recordID == recordID ? $0.copy() as? CKRecord : nil }
+            ?? CKRecord(recordType: pointRecordType(from: event.from), recordID: recordID)
         record[Field.delta] = Int64(event.delta)
         record[Field.createdAt] = event.createdAt
         if includingComment && !event.comment.isEmpty {
@@ -81,6 +86,14 @@ public enum CloudSchema {
         record[Field.comment] != nil
     }
 
+    public static func comment(of record: CKRecord) -> String {
+        AppConfig.cleanComment(record[Field.comment] as? String)
+    }
+
+    public static func isPoint(_ recordType: String) -> Bool {
+        recordType == RecordType.pointFromOwner || recordType == RecordType.pointFromParticipant
+    }
+
     /// Reads a point record. Anything other than a single +1 or −1 is ignored.
     public static func event(from record: CKRecord) -> PointEvent? {
         let side: Side
@@ -91,8 +104,20 @@ public enum CloudSchema {
         }
         guard let delta = record[Field.delta] as? Int, delta == 1 || delta == -1 else { return nil }
         let createdAt = record[Field.createdAt] as? Date ?? record.creationDate ?? .now
-        let comment = AppConfig.cleanComment(record[Field.comment] as? String)
-        return PointEvent(id: record.recordID.recordName, from: side, delta: delta, comment: comment, createdAt: createdAt)
+        // A point is saved once and only ever changed again for its note, so a record modified
+        // after it was created has an edited note. Needs no field of its own.
+        var editedAt: Date?
+        if let created = record.creationDate, let modified = record.modificationDate, modified.timeIntervalSince(created) > 1 {
+            editedAt = modified
+        }
+        return PointEvent(
+            id: record.recordID.recordName,
+            from: side,
+            delta: delta,
+            comment: comment(of: record),
+            createdAt: createdAt,
+            editedAt: editedAt
+        )
     }
 
     // MARK: Profiles

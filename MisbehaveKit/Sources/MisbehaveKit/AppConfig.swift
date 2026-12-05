@@ -10,6 +10,8 @@ public enum AppConfig {
     public static let connectionUserInfoKey = "connectionID"
     public static let maxNameLength = 40
     public static let maxCommentLength = 160
+    /// How long after giving it a point can still be taken back. Its note can be changed any time.
+    public static let deleteWindow: TimeInterval = 120
 
     public static func connectionURL(id: String) -> URL? {
         var components = URLComponents()

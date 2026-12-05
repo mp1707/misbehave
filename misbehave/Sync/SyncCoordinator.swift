@@ -11,6 +11,9 @@ final class SyncCoordinator: CKSyncEngineDelegate {
     private unowned let model: AppModel
     private var engines: [Side: CKSyncEngine] = [:]
     private var sendTasks: [Side: Task<Void, Never>] = [:]
+    /// Point records as the server last had them, this launch. Changing a note saves on top of
+    /// one of these; without its system fields CloudKit refuses the save and sends the record back.
+    private var serverPoints: [CKRecord.ID: CKRecord] = [:]
 
     init(model: AppModel) {
         self.model = model
@@ -42,6 +45,20 @@ final class SyncCoordinator: CKSyncEngineDelegate {
         queueSave(recordName: event.id, in: connection)
     }
 
+    /// Takes a point back: drops any upload still waiting and deletes the record.
+    func queuePointDeletion(_ id: String, in connection: Connection) {
+        guard !connection.isDemo, let engine = engines[connection.side] else { return }
+        let recordID = CKRecord.ID(recordName: id, zoneID: CloudSchema.zoneID(for: connection))
+        engine.state.remove(pendingRecordZoneChanges: [.saveRecord(recordID)])
+        engine.state.add(pendingRecordZoneChanges: [.deleteRecord(recordID)])
+        scheduleSend(connection.side)
+    }
+
+    /// The base to build a point's upload on, if the server has sent it this launch.
+    func serverPoint(_ recordID: CKRecord.ID) -> CKRecord? {
+        serverPoints[recordID]
+    }
+
     func queueProfile(of connection: Connection) {
         queueSave(recordName: connection.side.rawValue, in: connection)
     }
@@ -64,6 +81,9 @@ final class SyncCoordinator: CKSyncEngineDelegate {
             if connection.styleUnsent { queueStyle(of: connection) }
             for event in connection.events where event.unsent && event.from == connection.side {
                 queuePoint(event, in: connection)
+            }
+            for id in connection.pendingDeletions {
+                queuePointDeletion(id, in: connection)
             }
         }
     }
@@ -159,6 +179,9 @@ final class SyncCoordinator: CKSyncEngineDelegate {
 
         case .fetchedRecordZoneChanges(let changes):
             model.applyFetched(changes.modifications.map(\.record), side: side)
+            let takenBack = changes.deletions.filter { CloudSchema.isPoint($0.recordType) }.map(\.recordID)
+            for recordID in takenBack { serverPoints[recordID] = nil }
+            model.applyDeletedPoints(takenBack, side: side)
 
         case .didFetchChanges:
             model.didSync()
@@ -209,11 +232,29 @@ final class SyncCoordinator: CKSyncEngineDelegate {
                 }
                 if let again = model.styleSettled(record) { queueStyle(of: again) }
             } else {
-                model.pointUploaded(record.recordID)
+                serverPoints[record.recordID] = record
                 if CloudSchema.hasComment(record) { model.commentSaved() }
+                if let again = model.pointUploaded(record) { queuePoint(again.event, in: again.connection) }
             }
         }
         if !sent.savedRecords.isEmpty { model.quotaExceeded = false }
+
+        for recordID in sent.deletedRecordIDs {
+            serverPoints[recordID] = nil
+            model.pointDeletionSettled(recordID)
+        }
+        for (recordID, error) in sent.failedRecordDeletes {
+            switch error.code {
+            case .unknownItem:
+                // Never arrived, or already gone: either way it is not there any more.
+                model.pointDeletionSettled(recordID)
+            case .zoneNotFound, .userDeletedZone:
+                model.zoneDisappeared(recordID.zoneID, side: side)
+            default:
+                // Retried by the engine, or queued again the next time the app opens.
+                break
+            }
+        }
 
         for failure in sent.failedRecordSaves {
             let record = failure.record
@@ -228,9 +269,11 @@ final class SyncCoordinator: CKSyncEngineDelegate {
                     if let server = failure.error.serverRecord, let again = model.profileSettled(server) {
                         queueProfile(of: again)
                     }
-                } else {
-                    // Points never change, so "already there" means it arrived.
-                    model.pointUploaded(record.recordID)
+                } else if let server = failure.error.serverRecord {
+                    // The point is already there. If its note differs, we changed it: save again on top
+                    // of the server's record.
+                    serverPoints[server.recordID] = server
+                    if let again = model.pointUploaded(server) { queuePoint(again.event, in: again.connection) }
                 }
             case .unknownItem:
                 if isProfile, let again = model.profileNeedsFreshRecord(record.recordID) {

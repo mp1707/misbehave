@@ -43,8 +43,8 @@ private func makeConnection(id: String = "conn-1", side: Side = .owner, events: 
         let event = PointEvent(id: "e1", from: .participant, delta: 1)
         let first = connection.insert(event)
         let second = connection.insert(event)
-        #expect(first)
-        #expect(!second)
+        #expect(first == .added)
+        #expect(second == .unchanged)
         #expect(connection.myScore == 1)
     }
 
@@ -63,9 +63,95 @@ private func makeConnection(id: String = "conn-1", side: Side = .owner, events: 
         connection.insert(PointEvent(id: "e1", from: .owner, delta: 1, unsent: true))
         #expect(connection.hasUnsentEvents)
         let changed = connection.insert(PointEvent(id: "e1", from: .owner, delta: 1))
-        #expect(changed)
+        #expect(changed == .confirmed)
         #expect(!connection.hasUnsentEvents)
         #expect(connection.events.count == 1)
+    }
+}
+
+@Suite struct EditAndDeleteTests {
+    @Test func aChangedNoteFromThePartnerReplacesTheOldOne() {
+        var connection = makeConnection(events: [PointEvent(id: "e1", from: .participant, delta: 1, comment: "old")])
+        let edited = Date(timeIntervalSince1970: 500)
+        let result = connection.insert(PointEvent(id: "e1", from: .participant, delta: 1, comment: "new", editedAt: edited))
+        #expect(result == .edited)
+        #expect(connection.events.count == 1)
+        #expect(connection.events[0].comment == "new")
+        #expect(connection.events[0].editedAt == edited)
+        #expect(connection.myScore == 1)
+    }
+
+    @Test func aNoteChangedHereWinsUntilCloudKitHasIt() {
+        var connection = makeConnection(events: [PointEvent(id: "e1", from: .owner, delta: 1, comment: "new", unsent: true)])
+        #expect(connection.insert(PointEvent(id: "e1", from: .owner, delta: 1, comment: "old")) == .unchanged)
+        #expect(connection.events[0].comment == "new")
+        #expect(connection.events[0].unsent)
+        #expect(connection.insert(PointEvent(id: "e1", from: .owner, delta: 1, comment: "new")) == .confirmed)
+        #expect(!connection.events[0].unsent)
+    }
+
+    @Test func aPointTakenBackHereDoesNotComeBack() {
+        var connection = makeConnection(events: [PointEvent(id: "e1", from: .owner, delta: 1, comment: "oops")])
+        connection.removeEvent("e1")
+        connection.pendingDeletions.insert("e1")
+        #expect(connection.hasUnsentEvents)
+        #expect(connection.insert(PointEvent(id: "e1", from: .owner, delta: 1, comment: "oops")) == .unchanged)
+        #expect(connection.events.isEmpty)
+        #expect(connection.partnerScore == 0)
+    }
+
+    @Test func pointsCanOnlyBeTakenBackForTwoMinutes() {
+        let given = Date(timeIntervalSince1970: 1000)
+        let event = PointEvent(from: .owner, delta: 1, createdAt: given)
+        #expect(event.canBeDeleted(at: given.addingTimeInterval(119)))
+        #expect(!event.canBeDeleted(at: given.addingTimeInterval(121)))
+    }
+
+    @Test func theSnapshotCarriesOutEditsAndDeletionsFromTheInbox() {
+        var state = StoreState()
+        state.connections = [makeConnection(events: [
+            PointEvent(id: "kept", from: .participant, delta: 1, comment: "old"),
+            PointEvent(id: "gone", from: .participant, delta: 1, comment: "oops"),
+        ])]
+        var zone = ZoneInbox()
+        zone.insert(PointEvent(id: "kept", from: .participant, delta: 1, comment: "new"))
+        zone.delete("gone")
+        var inbox = Inbox()
+        inbox.zones["conn-1"] = zone
+
+        state.absorb(inbox)
+        #expect(state.connections[0].events.map(\.id) == ["kept"])
+        #expect(state.connections[0].events[0].comment == "new")
+        #expect(state.connections[0].myScore == 1)
+
+        // Once the app has both, the inbox lets go of them.
+        inbox.prune(against: state)
+        #expect(inbox.zones["conn-1"]?.events.isEmpty == true)
+        #expect(inbox.zones["conn-1"]?.deletedEventIDs.isEmpty == true)
+    }
+
+    @Test func pruningKeepsAnEditTheAppHasNotSeen() {
+        var state = StoreState()
+        state.connections = [makeConnection(events: [PointEvent(id: "e1", from: .participant, delta: 1, comment: "old")])]
+        var zone = ZoneInbox()
+        zone.insert(PointEvent(id: "e1", from: .participant, delta: 1, comment: "new"))
+        var inbox = Inbox()
+        inbox.zones["conn-1"] = zone
+        inbox.prune(against: state)
+        #expect(inbox.zones["conn-1"]?.events.map(\.comment) == ["new"])
+    }
+
+    @Test func olderInboxFilesStillLoad() throws {
+        let json = #"{"zones":{"conn-1":{"events":[]}}}"#
+        let inbox = try JSONDecoder().decode(Inbox.self, from: Data(json.utf8))
+        #expect(inbox.zones["conn-1"]?.deletedEventIDs.isEmpty == true)
+    }
+
+    @Test func changesReadAsTakenBackAndNewNotes() {
+        let changes = [PointChangeSummary(connectionID: "c", partnerName: "Anna", role: .goodboy, editedComments: ["made coffee"], takenBack: [1])]
+        let text = PushText.content(forChanges: changes)
+        #expect(text?.title == "Anna")
+        #expect(text?.body == "Took back the +1 goodboy point\nChanged a note: \u{201C}made coffee\u{201D}")
     }
 }
 

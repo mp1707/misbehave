@@ -57,6 +57,44 @@ extension StoreState {
     }
 }
 
+/// Partner points that were changed after they arrived: a new note, or taken back.
+public struct PointChangeSummary: Sendable, Equatable {
+    public var connectionID: String
+    public var partnerName: String?
+    /// The receiving person's role in this connection.
+    public var role: Role
+    /// The new notes, oldest point first.
+    public var editedComments: [String]
+    /// The deltas of the points taken back.
+    public var takenBack: [Int]
+
+    public init(connectionID: String, partnerName: String?, role: Role, editedComments: [String] = [], takenBack: [Int] = []) {
+        self.connectionID = connectionID
+        self.partnerName = partnerName
+        self.role = role
+        self.editedComments = editedComments
+        self.takenBack = takenBack
+    }
+}
+
+extension StoreState {
+    /// What the partner changed about points already received, per connection.
+    public func changeSummaries(edited: [String: [PointEvent]], takenBack: [String: [PointEvent]]) -> [PointChangeSummary] {
+        connections.compactMap { connection in
+            let notes = (edited[connection.id] ?? []).sorted { $0.createdAt < $1.createdAt }.map(\.comment).filter { !$0.isEmpty }
+            let deltas = (takenBack[connection.id] ?? []).sorted { $0.createdAt < $1.createdAt }.map(\.delta)
+            guard !notes.isEmpty || !deltas.isEmpty else { return nil }
+            return PointChangeSummary(
+                connectionID: connection.id,
+                partnerName: connection.partnerShownName,
+                role: connection.myRole,
+                editedComments: notes,
+                takenBack: deltas
+            )
+        }
+    }
+}
+
 extension Connection {
     /// The nickname this person gave the partner, else the partner's own name; nil if neither is known.
     public var partnerShownName: String? {
@@ -126,6 +164,23 @@ public enum PushText {
             return text
         }
         return (nil, lines.joined(separator: "\n"))
+    }
+
+    /// "Took back the +1 goodgirl point" and "Changed a note: “…”"; nil when there is nothing to say.
+    public static func content(forChanges changes: [PointChangeSummary]) -> (title: String?, body: String)? {
+        guard let first = changes.first else { return nil }
+        func lines(_ change: PointChangeSummary) -> [String] {
+            change.takenBack.map { format("push.taken.back", phrase(delta: $0, role: change.role)) }
+                + change.editedComments.map { format("push.note.changed", quoted($0)) }
+        }
+        if changes.count == 1 {
+            return (first.partnerName.flatMap { $0.isEmpty ? nil : $0 }, lines(first).joined(separator: "\n"))
+        }
+        let body = changes.flatMap { change in
+            let name = change.partnerName.flatMap { $0.isEmpty ? nil : $0 } ?? partnerFallback
+            return lines(change).map { name + ": " + $0 }
+        }
+        return (nil, body.joined(separator: "\n"))
     }
 
     static func string(_ key: String) -> String {

@@ -8,7 +8,8 @@ import WidgetKit
 /// The push only says that something changed in one of the two databases. The extension fetches
 /// the new entries itself, files them where the widget can read them, and rewrites the text to
 /// e.g. "+1 goodgirl point" plus the note, with the partner's name as title and the mascot, in the
-/// connection's colours, as picture.
+/// connection's colours, as picture. A push that only carries a changed note or a point taken
+/// back says so instead.
 /// If anything fails or takes too long, the neutral text is delivered as it came.
 final class NotificationService: UNNotificationServiceExtension {
     private static let refresher = InboxRefresher()
@@ -31,6 +32,19 @@ final class NotificationService: UNNotificationServiceExtension {
         work = Task {
             let outcome = await Self.refresher.refresh(side: side)
             WidgetCenter.shared.reloadAllTimelines()
+            let changes = outcome.snapshot.changeSummaries(edited: outcome.edited, takenBack: outcome.takenBack)
+            if outcome.newEventIDs.isEmpty, let text = PushText.content(forChanges: changes) {
+                // Nothing new, but the partner changed a note or took a point back.
+                delivery.finish { content in
+                    if let title = text.title { content.title = title }
+                    content.body = text.body
+                    content.threadIdentifier = "points"
+                    if changes.count == 1 {
+                        content.userInfo[AppConfig.connectionUserInfoKey] = changes[0].connectionID
+                    }
+                }
+                return
+            }
             let summaries = outcome.snapshot.unseenSummaries(side: side, alsoCounting: outcome.newEventIDs)
             delivery.finish { content in
                 guard let text = PushText.content(for: summaries) else { return }

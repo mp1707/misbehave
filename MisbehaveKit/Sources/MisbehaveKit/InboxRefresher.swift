@@ -9,6 +9,10 @@ public actor InboxRefresher {
     public struct Outcome: Sendable {
         /// Ids of events this run saw for the first time, by connection.
         public var newEventIDs: [String: Set<String>] = [:]
+        /// Known partner points whose note the partner changed, by connection.
+        public var edited: [String: [PointEvent]] = [:]
+        /// Partner points the partner took back, as they were, by connection.
+        public var takenBack: [String: [PointEvent]] = [:]
         /// App state merged with the inbox after the run.
         public var snapshot = StoreState()
     }
@@ -45,7 +49,7 @@ public actor InboxRefresher {
             if Task.isCancelled { break }
             let database = connection.side == .owner ? container.privateCloudDatabase : container.sharedCloudDatabase
             var zone = inbox.zones[connection.id] ?? ZoneInbox()
-            let fetched: (records: [CKRecord], token: Data?)
+            let fetched: (records: [CKRecord], deletions: [(recordID: CKRecord.ID, recordType: String)], token: Data?)
             do {
                 fetched = try await fetch(CloudSchema.zoneID(for: connection), in: database, since: zone.changeToken)
                 report.zonesFetched += 1
@@ -56,9 +60,19 @@ public actor InboxRefresher {
             }
             for record in fetched.records {
                 if let event = CloudSchema.event(from: record) {
-                    guard event.from == connection.side.other, !connection.containsEvent(event.id) else { continue }
-                    if zone.insert(event) {
+                    guard event.from == connection.side.other else { continue }
+                    let known = connection.events.first { $0.id == event.id }
+                    if let known, known.comment == event.comment {
+                        zone.events.removeAll { $0.id == event.id }
+                        continue
+                    }
+                    switch zone.insert(event) {
+                    case .added where known == nil:
                         outcome.newEventIDs[connection.id, default: []].insert(event.id)
+                    case .added, .edited:
+                        outcome.edited[connection.id, default: []].append(event)
+                    case .unchanged, .confirmed:
+                        break
                     }
                 } else if let profile = CloudSchema.profile(from: record), profile.side == connection.side.other {
                     zone.partnerName = profile.name
@@ -67,6 +81,15 @@ public actor InboxRefresher {
                 if let style = CloudSchema.style(from: record), style.updatedAt > zone.style?.updatedAt ?? .distantPast {
                     zone.style = style
                 }
+            }
+            let partnerType = CloudSchema.pointRecordType(from: connection.side.other)
+            for deletion in fetched.deletions where deletion.recordType == partnerType {
+                let id = deletion.recordID.recordName
+                let point = zone.events.first { $0.id == id } ?? connection.events.first { $0.id == id }
+                let wasNew = outcome.newEventIDs[connection.id]?.remove(id) != nil
+                outcome.edited[connection.id]?.removeAll { $0.id == id }
+                zone.delete(id)
+                if let point, !wasNew { outcome.takenBack[connection.id, default: []].append(point) }
             }
             zone.changeToken = fetched.token
             inbox.zones[connection.id] = zone
@@ -85,9 +108,10 @@ public actor InboxRefresher {
         _ zoneID: CKRecordZone.ID,
         in database: CKDatabase,
         since tokenData: Data?
-    ) async throws -> (records: [CKRecord], token: Data?) {
+    ) async throws -> (records: [CKRecord], deletions: [(recordID: CKRecord.ID, recordType: String)], token: Data?) {
         var token = CloudSchema.decodeToken(tokenData)
         var records: [CKRecord] = []
+        var deletions: [(recordID: CKRecord.ID, recordType: String)] = []
         var retriedExpiredToken = false
         while true {
             do {
@@ -97,15 +121,21 @@ public actor InboxRefresher {
                         records.append(modification.record)
                     }
                 }
+                for deletion in page.deletions where CloudSchema.isPoint(deletion.recordType) {
+                    // A point saved and taken back within one page shows up as a deletion only.
+                    records.removeAll { $0.recordID == deletion.recordID }
+                    deletions.append((deletion.recordID, deletion.recordType))
+                }
                 token = page.changeToken
                 if !page.moreComing { break }
             } catch let error as CKError where error.code == .changeTokenExpired && !retriedExpiredToken {
                 retriedExpiredToken = true
                 token = nil
                 records = []
+                deletions = []
             }
         }
-        return (records, token.flatMap(CloudSchema.encodeToken))
+        return (records, deletions, token.flatMap(CloudSchema.encodeToken))
     }
 
     public static func describe(_ error: any Error) -> String {

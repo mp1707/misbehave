@@ -17,7 +17,8 @@ public enum Side: String, Codable, Sendable {
     public var other: Side { self == .owner ? .participant : .owner }
 }
 
-/// One tap. Never changed or deleted; a score is the sum of the deltas.
+/// One tap; a score is the sum of the deltas. The giver can change the note at any time
+/// and take the point back within `AppConfig.deleteWindow`; the delta never changes.
 public struct PointEvent: Codable, Sendable, Hashable, Identifiable {
     public var id: String
     public var from: Side
@@ -25,7 +26,9 @@ public struct PointEvent: Codable, Sendable, Hashable, Identifiable {
     /// Why the point was given. Required for new points; empty for points from before notes existed.
     public var comment: String
     public var createdAt: Date
-    /// Written locally but not yet confirmed by CloudKit.
+    /// When the note was last changed; nil if it never was.
+    public var editedAt: Date?
+    /// Written locally (new or edited) but not yet confirmed by CloudKit.
     public var unsent: Bool
 
     public init(
@@ -34,6 +37,7 @@ public struct PointEvent: Codable, Sendable, Hashable, Identifiable {
         delta: Int,
         comment: String = "",
         createdAt: Date = .now,
+        editedAt: Date? = nil,
         unsent: Bool = false
     ) {
         self.id = id
@@ -41,7 +45,13 @@ public struct PointEvent: Codable, Sendable, Hashable, Identifiable {
         self.delta = delta
         self.comment = comment
         self.createdAt = createdAt
+        self.editedAt = editedAt
         self.unsent = unsent
+    }
+
+    /// A point can only be taken back shortly after it was given, in case it was an accident.
+    public func canBeDeleted(at date: Date = .now) -> Bool {
+        date.timeIntervalSince(createdAt) < AppConfig.deleteWindow
     }
 
     public init(from decoder: any Decoder) throws {
@@ -51,7 +61,49 @@ public struct PointEvent: Codable, Sendable, Hashable, Identifiable {
         delta = try container.decode(Int.self, forKey: .delta)
         comment = try container.decodeIfPresent(String.self, forKey: .comment) ?? ""
         createdAt = try container.decode(Date.self, forKey: .createdAt)
+        editedAt = try container.decodeIfPresent(Date.self, forKey: .editedAt)
         unsent = try container.decodeIfPresent(Bool.self, forKey: .unsent) ?? false
+    }
+}
+
+/// What merging a point into a list did.
+public enum PointMerge: Sendable, Equatable {
+    case unchanged
+    case added
+    /// A known point with a new note.
+    case edited
+    /// A point we sent was confirmed.
+    case confirmed
+
+    public var changed: Bool { self != .unchanged }
+}
+
+extension Array where Element == PointEvent {
+    /// Adds a point or brings a known one up to date. A note changed here and not yet sent
+    /// wins over what comes in; once CloudKit has the same note, the point counts as sent.
+    @discardableResult
+    public mutating func merge(_ event: PointEvent) -> PointMerge {
+        guard let index = firstIndex(where: { $0.id == event.id }) else {
+            append(event)
+            return .added
+        }
+        let known = self[index]
+        if known.unsent {
+            guard !event.unsent, event.comment == known.comment else { return .unchanged }
+            self[index].unsent = false
+            return .confirmed
+        }
+        guard !event.unsent else { return .unchanged }
+        if event.comment != known.comment {
+            self[index].comment = event.comment
+            self[index].editedAt = event.editedAt ?? known.editedAt ?? .now
+            return .edited
+        }
+        if known.editedAt == nil, let editedAt = event.editedAt {
+            self[index].editedAt = editedAt
+            return .edited
+        }
+        return .unchanged
     }
 }
 
@@ -88,6 +140,9 @@ public struct Connection: Codable, Sendable, Hashable, Identifiable {
     public var styleSystemFields: Data?
     /// The local style differs from what CloudKit has.
     public var styleUnsent: Bool = false
+    /// Own points taken back here whose deletion CloudKit has not confirmed yet.
+    /// Keeps a fetch from bringing them back in the meantime.
+    public var pendingDeletions: Set<String> = []
 
     public init(
         id: String,
@@ -145,6 +200,7 @@ public struct Connection: Codable, Sendable, Hashable, Identifiable {
         style = try container.decodeIfPresent(ConnectionStyle.self, forKey: .style)
         styleSystemFields = try container.decodeIfPresent(Data.self, forKey: .styleSystemFields)
         styleUnsent = try container.decodeIfPresent(Bool.self, forKey: .styleUnsent) ?? false
+        pendingDeletions = try container.decodeIfPresent(Set<String>.self, forKey: .pendingDeletions) ?? []
     }
 
     public var look: Look { style?.look ?? Look() }
@@ -165,7 +221,7 @@ public struct Connection: Codable, Sendable, Hashable, Identifiable {
         events.reduce(0) { $1.from == giver ? $0 + $1.delta : $0 }
     }
 
-    public var hasUnsentEvents: Bool { events.contains(where: \.unsent) }
+    public var hasUnsentEvents: Bool { events.contains(where: \.unsent) || !pendingDeletions.isEmpty }
 
     /// The newest point the partner gave that came with a note; the widget shows it.
     public var latestReceivedNote: PointEvent? {
@@ -176,16 +232,18 @@ public struct Connection: Codable, Sendable, Hashable, Identifiable {
         events.contains { $0.id == id }
     }
 
-    /// Adds the event unless its id is already known. Returns whether anything changed.
+    /// Adds the event or brings a known one up to date. A point taken back here stays gone.
     @discardableResult
-    public mutating func insert(_ event: PointEvent) -> Bool {
-        if let index = events.firstIndex(where: { $0.id == event.id }) {
-            guard events[index].unsent, !event.unsent else { return false }
-            events[index].unsent = false
-            return true
-        }
-        events.append(event)
-        return true
+    public mutating func insert(_ event: PointEvent) -> PointMerge {
+        guard !pendingDeletions.contains(event.id) else { return .unchanged }
+        return events.merge(event)
+    }
+
+    /// Removes a point, e.g. because the partner took it back. Returns it if it was there.
+    @discardableResult
+    public mutating func removeEvent(_ id: String) -> PointEvent? {
+        guard let index = events.firstIndex(where: { $0.id == id }) else { return nil }
+        return events.remove(at: index)
     }
 }
 
@@ -261,18 +319,35 @@ public struct StoreState: Codable, Sendable, Hashable {
 /// What the notification extension fetched for one zone. Only the extension writes it.
 public struct ZoneInbox: Codable, Sendable, Hashable {
     public var changeToken: Data?
+    /// New partner points, and known ones whose note the partner changed.
     public var events: [PointEvent] = []
+    /// Partner points the partner took back.
+    public var deletedEventIDs: Set<String> = []
     public var partnerName: String?
     public var partnerRole: Role?
     public var style: ConnectionStyle?
 
     public init() {}
 
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        changeToken = try container.decodeIfPresent(Data.self, forKey: .changeToken)
+        events = try container.decodeIfPresent([PointEvent].self, forKey: .events) ?? []
+        deletedEventIDs = try container.decodeIfPresent(Set<String>.self, forKey: .deletedEventIDs) ?? []
+        partnerName = try container.decodeIfPresent(String.self, forKey: .partnerName)
+        partnerRole = try container.decodeIfPresent(Role.self, forKey: .partnerRole)
+        style = try? container.decodeIfPresent(ConnectionStyle.self, forKey: .style)
+    }
+
     @discardableResult
-    public mutating func insert(_ event: PointEvent) -> Bool {
-        guard !events.contains(where: { $0.id == event.id }) else { return false }
-        events.append(event)
-        return true
+    public mutating func insert(_ event: PointEvent) -> PointMerge {
+        deletedEventIDs.remove(event.id)
+        return events.merge(event)
+    }
+
+    public mutating func delete(_ id: String) {
+        events.removeAll { $0.id == id }
+        deletedEventIDs.insert(id)
     }
 }
 
@@ -324,14 +399,18 @@ public struct Inbox: Codable, Sendable, Hashable {
 
     public init() {}
 
-    /// Drops zones the app no longer knows and events the app already has.
+    /// Drops zones the app no longer knows, events the app already has as they are,
+    /// and deletions the app has already carried out.
     public mutating func prune(against state: StoreState) {
         for (id, var zone) in zones {
             guard let connection = state.connection(id), !connection.isDemo else {
                 zones[id] = nil
                 continue
             }
-            zone.events.removeAll { connection.containsEvent($0.id) }
+            zone.events.removeAll { event in
+                connection.events.contains { $0.id == event.id && $0.comment == event.comment }
+            }
+            zone.deletedEventIDs = zone.deletedEventIDs.filter(connection.containsEvent)
             zones[id] = zone
         }
     }
@@ -344,7 +423,10 @@ extension StoreState {
         var changed = false
         for index in connections.indices {
             guard let zone = inbox.zones[connections[index].id] else { continue }
-            for event in zone.events where connections[index].insert(event) {
+            for event in zone.events where connections[index].insert(event).changed {
+                changed = true
+            }
+            for id in zone.deletedEventIDs where connections[index].removeEvent(id) != nil {
                 changed = true
             }
             if connections[index].partnerName == nil, let name = zone.partnerName {

@@ -68,7 +68,8 @@ Container `iCloud.com.mp17.mpapps.misbehave`. **A connection is a record zone** 
 | `PointFromParticipant` | event id | `delta` (+1/−1), `createdAt`, `comment` (String) |
 | `ConnectionStyle` | `style` | `payload` (String: `ConnectionStyle` as JSON) |
 
-- Points are immutable events; a score is the sum of the other side's deltas. No counters, so no sync conflicts.
+- A score is the sum of the other side's deltas. No counters, so no sync conflicts. The giver can change a point's note at any time and take the point back (delete the record) within 2 minutes (`AppConfig.deleteWindow`); the delta never changes. Both through a long press on the own bubble in the history.
+- Changing a note saves on top of the server's record: its system fields come from the last save or from the `serverRecordChanged` conflict (kept in memory by `SyncCoordinator`). "Edited" is read from the record's `modificationDate` vs `creationDate`, so it needs no field. A deletion not yet confirmed stays in `Connection.pendingDeletions` so a fetch cannot bring the point back.
 - `comment` is required in the UI but optional in the data (older points have none). If iCloud rejects a point because of the note (Production schema without the field), the app resends it without the note for the rest of that launch, so the point still arrives; Diagnose shows the error.
 - The style record is written by both partners; on a conflict the newer `updatedAt` inside the JSON wins. New look options need no schema change, only a new JSON key.
 - Which side a device is follows from the database the zone is in: private = owner, shared = participant. No local person id.
@@ -82,8 +83,9 @@ Container `iCloud.com.mp17.mpapps.misbehave`. **A connection is a record zone** 
 2. The push carries a neutral localized text (`push.neutral.body`), `mutable-content` and `content-available`.
 3. The notification extension fetches the new points (and the connection's style) with its own change tokens, writes them to the inbox, sets the real text ("+1 goodboy point" and the notes), attaches a picture of the receiver's mascot with the points in the connection's colours and pattern (`NotificationSticker`, the only part of a notification an app can colour) and reloads the widget.
 4. `content-available` also wakes the app, which syncs and reloads the widget.
-5. Fallback: if points arrive through a background sync and no remote notification was delivered, the app posts a local one.
-6. While the app is in the foreground, real pushes show no banner (the score changes on screen); only the demo connection's does.
+5. A changed note or a point taken back triggers the same push (a database subscription cannot tell them apart, and only the filtering entitlement could silence it); the extension then says "Changed a note: “…”" or "Took back the +1 goodgirl point". With the push's collapse id it replaces the earlier notification.
+6. Fallback: if points arrive through a background sync and no remote notification was delivered, the app posts a local one.
+7. While the app is in the foreground, real pushes show no banner (the score changes on screen); only the demo connection's does.
 
 Nothing visible happens without notification permission, and the extension does not run either. The app therefore shows a full-screen prompt on every launch until iOS has been asked.
 
@@ -143,6 +145,7 @@ xcodebuild -exportArchive -archivePath "$TMP/misbehave.xcarchive" \
 ## Open
 
 - Not yet seen on two real iPhones: a look changed on one phone reaching the other, its widget and the notification picture.
+- Not yet seen on two real iPhones: a changed note or a point taken back reaching the partner (app, widget, push text), and whether CloudKit pushes for a deleted record at all.
 
 
 - Not yet seen on a real iPhone: the mascot picture next to the notification text.

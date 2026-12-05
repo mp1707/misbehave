@@ -372,6 +372,38 @@ final class AppModel {
         }
     }
 
+    /// Changes the note of a point this person gave. Always possible; the partner sees the new note.
+    func editNote(of eventID: String, in id: String, to comment: String) {
+        let comment = AppConfig.cleanComment(comment)
+        guard !comment.isEmpty else { return }
+        let queued: (PointEvent, Connection)? = mutate { state in
+            guard let c = state.connections.firstIndex(where: { $0.id == id }),
+                  let e = state.connections[c].events.firstIndex(where: { $0.id == eventID }),
+                  state.connections[c].events[e].from == state.connections[c].side,
+                  state.connections[c].events[e].comment != comment else { return nil }
+            state.connections[c].events[e].comment = comment
+            state.connections[c].events[e].editedAt = .now
+            guard !state.connections[c].isDemo else { return nil }
+            state.connections[c].events[e].unsent = true
+            return (state.connections[c].events[e], state.connections[c])
+        }
+        if let (event, connection) = queued { sync.queuePoint(event, in: connection) }
+    }
+
+    /// Takes back a point this person gave, e.g. one tapped by accident. Only within `AppConfig.deleteWindow`.
+    func deletePoint(_ eventID: String, in id: String) {
+        let queued: Connection? = mutate { state in
+            guard let c = state.connections.firstIndex(where: { $0.id == id }),
+                  let event = state.connections[c].events.first(where: { $0.id == eventID }),
+                  event.from == state.connections[c].side, event.canBeDeleted() else { return nil }
+            state.connections[c].removeEvent(eventID)
+            guard !state.connections[c].isDemo else { return nil }
+            state.connections[c].pendingDeletions.insert(eventID)
+            return state.connections[c]
+        }
+        if let queued { sync.queuePointDeletion(eventID, in: queued) }
+    }
+
     /// The demo partner mirrors whatever you do, so both directions and the notification can be tried alone.
     private func scheduleDemoReply(mirroring delta: Int) {
         demoPending.append(delta)
@@ -544,7 +576,7 @@ final class AppModel {
                       let index = Self.ensureConnection(for: zoneID, side: side, in: &state) else { continue }
 
                 if let event = CloudSchema.event(from: record) {
-                    if state.connections[index].insert(event), event.from == side.other {
+                    if state.connections[index].insert(event) == .added, event.from == side.other {
                         receivedIn.insert(state.connections[index].id)
                     }
                 } else if let profile = CloudSchema.profile(from: record) {
@@ -586,6 +618,19 @@ final class AppModel {
         }
         for id in partnerLeft { endedByPartner(id, deleteZone: true) }
         partnerPointsArrived(receivedIn)
+    }
+
+    /// Points deleted on the server: taken back by the partner, or by us on this or another device.
+    func applyDeletedPoints(_ recordIDs: [CKRecord.ID], side: Side) {
+        guard !recordIDs.isEmpty else { return }
+        mutate { state in
+            for recordID in recordIDs {
+                guard let index = state.connections.firstIndex(where: { $0.id == recordID.zoneID.zoneName }),
+                      state.connections[index].side == side else { continue }
+                state.connections[index].removeEvent(recordID.recordName)
+                state.connections[index].pendingDeletions.remove(recordID.recordName)
+            }
+        }
     }
 
     func zoneAppeared(_ zoneID: CKRecordZone.ID, side: Side) {
@@ -659,11 +704,30 @@ final class AppModel {
         }
     }
 
-    func pointUploaded(_ recordID: CKRecord.ID) {
+    /// A point is on the server as `record`. Returns it if the note there is not the one we have,
+    /// because it was changed while the upload was under way, so it has to be sent again.
+    func pointUploaded(_ record: CKRecord) -> (event: PointEvent, connection: Connection)? {
         mutate { state in
+            let recordID = record.recordID
             guard let c = state.connections.firstIndex(where: { $0.id == recordID.zoneID.zoneName }),
-                  let e = state.connections[c].events.firstIndex(where: { $0.id == recordID.recordName }) else { return }
-            state.connections[c].events[e].unsent = false
+                  let e = state.connections[c].events.firstIndex(where: { $0.id == recordID.recordName }),
+                  state.connections[c].events[e].unsent else { return nil }
+            let event = state.connections[c].events[e]
+            // While iCloud refuses notes, a point counts as sent without one.
+            if cloudRejectsComments || CloudSchema.comment(of: record) == event.comment {
+                state.connections[c].events[e].unsent = false
+                return nil
+            }
+            return (event, state.connections[c])
+        }
+    }
+
+    /// A point we took back is gone from the server.
+    func pointDeletionSettled(_ recordID: CKRecord.ID) {
+        mutate { state in
+            guard let c = state.connections.firstIndex(where: { $0.id == recordID.zoneID.zoneName }) else { return }
+            state.connections[c].pendingDeletions.remove(recordID.recordName)
+            state.connections[c].removeEvent(recordID.recordName)
         }
     }
 
@@ -743,7 +807,12 @@ final class AppModel {
             return CloudSchema.styleRecord(style, in: recordID.zoneID, systemFields: connection.styleSystemFields)
         }
         guard let event = connection.events.first(where: { $0.id == recordID.recordName && $0.from == side }) else { return nil }
-        return CloudSchema.pointRecord(event, in: recordID.zoneID, includingComment: !cloudRejectsComments)
+        return CloudSchema.pointRecord(
+            event,
+            in: recordID.zoneID,
+            includingComment: !cloudRejectsComments,
+            base: sync.serverPoint(recordID)
+        )
     }
 }
 

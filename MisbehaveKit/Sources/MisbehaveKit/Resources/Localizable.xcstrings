@@ -165,6 +165,28 @@
           }
         }
       }
+    },
+    "push.note.changed" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Changed a note: %@"
+          }
+        }
+      }
+    },
+    "push.taken.back" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Took back the %@"
+          }
+        }
+      }
     }
   },
   "version" : "1.0"
