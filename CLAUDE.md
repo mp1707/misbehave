@@ -148,7 +148,7 @@ xcodebuild -exportArchive -archivePath "$TMP/misbehave.xcarchive" \
 ## Open
 
 - Not yet seen on two real iPhones: a look changed on one phone reaching the other, its widget and the notification picture.
-- The `image` field is not in the Production schema yet: create it in Development (Asset, on both point types), then Marco deploys. Until then TestFlight points arrive without their photo.
+- The `image` field (Asset, both point types) exists in Development but not yet in Production: Marco deploys it. Until then TestFlight points arrive without their photo.
 - Not yet seen on two real iPhones: a photo reaching the partner (history, notification picture).
 - Not yet seen on two real iPhones: a changed note or a point taken back reaching the partner (app, widget, push text), and whether CloudKit pushes for a deleted record at all.
 
